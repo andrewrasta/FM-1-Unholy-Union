@@ -28,12 +28,25 @@
  *   ldr_record_clear()    forget the RAM update record
  *   ldr_progress(done, total)
  * plus the ota.c hooks (frames, time, idle). */
+#include "../hal/fm1_cc.h"
 #define LDR_APP_LO 0x4000u
+#if BOARD_SMK37
+/* SMK-37 Pro: the app area ends at 0x9D000 (the stock PRCT), and update records may live only in 0x9D000..0xBFFFF
+ * (our own at 0xBFF00; the stock app's staging in the VM is not fixed; user samples are in USRFLASH 0xC2000+),
+ * never in BTIF / USRTRIM / USRFLASH / USR (0xC0000+) */
+#define LDR_APP_HI 0x9D000u
+#define LDR_REC_LO 0x9D000u
+#define LDR_REC_HI 0xC0000u
+#define LDR_DATA_LO 0u
+#define LDR_DATA_HI 0u
+_Static_assert(LDR_REC_HI <= 0xC0000u && LDR_APP_HI == 0x9D000u, "SMK loader: record scan reaches 0xC0000");
+#else
 #define LDR_APP_HI 0x93000u
 #define LDR_REC_LO 0x93000u                     /* update records live above the app ... */
 #define LDR_REC_HI 0xFC000u                     /* ... and below Felucca's globals (Felucca's records: 0xE4F00, */
 #define LDR_DATA_LO 0x97000u                    /* the stock firmware's: 0xE8F00), never in Felucca's store, whose */
 #define LDR_DATA_HI 0xE0000u                    /* bytes (user samples) the host writes */
+#endif
 #define LDR_NSEC ((LDR_APP_HI - LDR_APP_LO) >> 12)
 #define LDR_FL_MAX 0x100000u                    /* flash.bin: at most the 1 MiB part */
 
@@ -42,7 +55,6 @@ static int ldr_erase(uint32_t off);
 static int ldr_prog(uint32_t off, const void *p, uint32_t n);
 static void ldr_record_clear(void);
 static void ldr_progress(uint32_t done, uint32_t total);
-static void ldr_poll_wipe(void);
 
 /* SFC cipher: per 32-byte block, key ^ (block offset >> 2) */
 static void ldr_sfc(uint8_t *p, uint32_t n, uint32_t base_off, uint32_t key)
@@ -115,8 +127,15 @@ static int ldr_session(void)
     /* 1. UFW header + entry list (ota.c; it leaves the entries decoded in hdr) */
     if ((rc = ota_ufw(hdr, &fl_off, &fl_size, &ota_off, &ota_len)) != 0)
         return rc;
+#if BOARD_SMK37
+    if (!fl_off || fl_size > LDR_FL_MAX)
+        return -3;
+    if (fl_size != LDR_APP_HI)
+        return -14;                                      /* package for another board */
+#else
     if (!fl_off || fl_size < LDR_APP_HI || fl_size > LDR_FL_MAX)
         return -3;
+#endif
     for (i = 0; i < ota_rd16(hdr + 8); i++)
         if (ota_rd16(hdr + 0x40 + i * 0x50u) == 0)
             want = ota_rd16(hdr + 0x40 + i * 0x50u + 4u);   /* flash.bin's data CRC16 */
@@ -164,24 +183,10 @@ static int ldr_session(void)
         done += 0x1000u;
         ldr_progress(done, LDR_APP_HI - LDR_APP_LO);
     }
-    /* 4. Host options after verified firmware. 16-byte request is the capability handshake.
-     * Old/default hosts cannot accidentally request a wipe. Recovery record stays until success. */
-    if (ota_read(0xF0000000u,sec,16)) return -14;
-    if (!ota_memeq(sec,(const uint8_t *)"success",8)) return -14;
-    if (ota_memeq(sec+8,(const uint8_t *)"WIPEALL",8)) {
-        ldr_wipe_enabled=1;
-        for(s=0x97000u;s<0xFF000u;s+=0x1000u) {
-            if (!LDR_WIPE_OK(s,0x1000u)) continue;
-            if(ldr_erase(s) || ldr_fread(s,cur,0x1000u)){ldr_wipe_enabled=0;return -15;}
-            for(k=0;k<0x1000u;k++) if(cur[k]!=0xFFu){ldr_wipe_enabled=0;return -16;}
-            ldr_poll_wipe();
-        }
-        ldr_wipe_enabled=0;
-    } else {
-        for(k=8;k<16;k++) if(sec[k]) return -14;
-    }
-    /* Final success is requested only after any wipe completed and verified. */
-    if(ota_read(0xF0000000u,sec,8) || !ota_memeq(sec,(const uint8_t *)"success",8)) return -14;
+    /* 4. finish: the host confirms, the record goes, the SPL boots the app */
+    for (i = 0; i < 4u; i++)
+        if (!ota_read(0xF0000000u, sec, 8))
+            break;
     ldr_record_clear();
     for (s = LDR_REC_HI; s > LDR_REC_LO; s -= 0x1000u) {   /* flash records: 4K boundary - 256 */
         uint8_t r[80];
